@@ -64,11 +64,20 @@ records_flush_locked() {
     printf '%s\n' "$now" >"$TMP_DIR/records/saved_at"
 }
 
+records_lock() {
+    local attempt=0
+    until flock -n 6; do
+        attempt=$((attempt+1))
+        [ "$attempt" -lt 4 ] || return 1
+        sleep 1
+    done
+}
+
 record_event() (
     local level=$1 code=$2 message=$3 kind=${4:-${TASK_KIND:-service}} document force=0
     mkdir -p "$RUN_DIR" || return 1
     exec 6>"$RUN_DIR/records.lock"
-    flock 6 || return 1
+    records_lock || return 1
     records_prepare || return 1
     document=$(
         . /usr/share/libubox/jshn.sh
@@ -94,7 +103,7 @@ record_task_complete() (
     [ -f "$TMP_DIR/live-task.json" ] || return 0
     mkdir -p "$RUN_DIR" || return 1
     exec 6>"$RUN_DIR/records.lock"
-    flock 6 || return 1
+    records_lock || return 1
     records_prepare || return 1
     name="$TASK_ID"
     [ "$TASK_KIND" != health ] || name=health
@@ -119,7 +128,7 @@ records_flush_due() (
 clear_event_records() (
     mkdir -p "$RUN_DIR" || return 1
     exec 6>"$RUN_DIR/records.lock"
-    flock 6 || return 1
+    records_lock || return 1
     records_prepare || return 1
     : >"$TMP_DIR/records/events.jsonl"
     : >"$TMP_DIR/records/errors.jsonl"
@@ -127,15 +136,24 @@ clear_event_records() (
 )
 
 json_records() (
-    local directory="$TMP_DIR/records" file document
+    local directory="$TMP_DIR/records" file document source snapshot="$TMP_DIR/records-read.$$"
     . /usr/share/libubox/jshn.sh
     mkdir -p "$RUN_DIR" || return 1
     exec 6>"$RUN_DIR/records.lock"
-    flock -s 6 || return 1
+    # 页面读取遇到记录提交时立即返回，保留页面已有记录。
+    flock -s -n 6 || { printf '%s\n' '{"busy":true}'; return 0; }
     [ -e "$directory/ready" ] || directory="$STATE_DIR/records"
     [ -d "$directory" ] || directory="$STATE_DIR/records.previous"
+    source=$([ "$directory" = "$TMP_DIR/records" ] && echo live || echo persisted)
+    mkdir -p "$snapshot" || return 1
+    trap 'rm -rf "$snapshot"' EXIT
+    if [ -d "$directory" ]; then cp -R "$directory/." "$snapshot/" || return 1; fi
+    flock -u 6
+    exec 6>&-
+    # JSON 组装使用内存快照，任务写入可继续执行。
+    directory="$snapshot"
     json_init
-    json_add_string source "$([ "$directory" = "$TMP_DIR/records" ] && echo live || echo persisted)"
+    json_add_string source "$source"
     json_add_array events
     if [ -f "$directory/events.jsonl" ]; then
         while IFS= read -r document; do

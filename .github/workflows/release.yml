@@ -69,6 +69,7 @@ jobs:
           python3 tests/test_dns_cleanup.py
           python3 tests/test_service_locks.py
           python3 tests/test_schedule_startup.py
+          python3 tests/test_task_responsiveness.py
           node tests/test_luci.js
 
       - name: Resolve beta or stable version

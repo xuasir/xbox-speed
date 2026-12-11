@@ -8,7 +8,7 @@ application_report_document() {
 }
 
 append_application_summary() {
-    local old="${JSON_PREFIX:-}" document summary checked signature current_signature now age same=0 status router measurement direct_set traffic clients passed failed unknown warnings stale=1
+    local old="${JSON_PREFIX:-}" document summary checked signature current_signature now age same=0 status router measurement direct_set traffic clients passed failed unknown warnings stale=1 verification_mode
     if [ ! -s "$TMP_DIR/last-application.json" ] && [ -s "$STATE_DIR/last-application.json" ]; then
         mkdir -p "$TMP_DIR"
         cp "$STATE_DIR/last-application.json" "$TMP_DIR/last-application.json" 2>/dev/null || true
@@ -17,6 +17,7 @@ append_application_summary() {
     # 状态页只读取摘要；完整验收条目留在报告中，按需查看。
     checked=$(printf '%s' "$document" | jsonfilter -e '@.checked_at' 2>/dev/null)
     signature=$(printf '%s' "$document" | jsonfilter -e '@.configuration_signature' 2>/dev/null)
+    verification_mode=$(printf '%s' "$document" | jsonfilter -e '@.verification_mode' 2>/dev/null)
     summary=$(printf '%s' "$document" | jsonfilter -e '@.summary' 2>/dev/null)
     [ -n "$summary" ] || summary='{}'
     . /usr/share/libubox/jshn.sh
@@ -40,6 +41,7 @@ append_application_summary() {
     if [ "$same" = 1 ] && [ "$age" -ge 0 ] && [ "$age" -lt 60 ]; then stale=0; fi
     json_set_namespace "$old"
     json_add_object last_application
+    json_add_string verification_mode "${verification_mode:-full}"
     json_add_string status "${status:-none}"; json_add_int checked_at "$(to_int "$checked")"
     json_add_string router "$router"; json_add_string measurement "${measurement:-skipped}"; json_add_string direct_set "${direct_set:-skipped}"
     json_add_string traffic "${traffic:-unknown}"; json_add_string clients "${clients:-unknown}"
@@ -114,9 +116,9 @@ application_from_report() {
 }
 
 verify_router() {
-    local report rc
+    local report rc verification_mode=${1:-full}
     task_stage verification
-    report=$(diagnostic_environment); rc=$?
+    report=$(diagnostic_environment "$verification_mode"); rc=$?
     if [ "$rc" != 0 ] || [ -z "$report" ]; then
         TASK_APPLY_STATUS=unknown; TASK_APPLY_CODE=VERIFICATION_EXECUTION_FAILED
         TASK_APPLY_MESSAGE='验收未正常完成，不能确认成功'
@@ -125,6 +127,9 @@ verify_router() {
     fi
     record_application_report "$report" || true
     application_from_report "$report"; rc=$?
+    if [ "$verification_mode" = quick ] && [ "$rc" = 0 ]; then
+        TASK_APPLY_MESSAGE='配置快速抽查通过；完整入口与下载资源可通过“检查生效”检查'
+    fi
     task_event INFO "$TASK_APPLY_CODE" "$TASK_APPLY_MESSAGE"
     return "$rc"
 }
@@ -178,7 +183,7 @@ $(pending_cleanup_rules)"; then
 }
 
 apply_and_verify() {
-    local previous_instance previous_rules rc action=${1:-reload}
+    local previous_instance previous_rules rc action=${1:-start}
     previous_instance=$(cat "$STATE_DIR/main_instance" 2>/dev/null); previous_instance=${previous_instance:-$DNS_INSTANCE}
     previous_rules=$(cat "$STATE_DIR/main_rules" 2>/dev/null)
     task_stage application
@@ -190,7 +195,7 @@ apply_and_verify() {
             return 1
         fi
     fi
-    if ! "$INIT" "$action" 7>&- 8>&- 9>&-; then
+    if ! (close_service_fds; "$INIT" "$action"); then
         TASK_APPLY_STATUS=failed
         if [ "$action" = restart ]; then
             TASK_APPLY_CODE=RESTART_FAILED
@@ -208,7 +213,7 @@ apply_and_verify() {
             if resolver_running && [ "$(listeners_53)" = dnsmasq ]; then break; fi
             sleep 1
         done
-        verify_router
+        verify_router quick
     else
         verify_disabled "$previous_instance" "$previous_rules"
     fi

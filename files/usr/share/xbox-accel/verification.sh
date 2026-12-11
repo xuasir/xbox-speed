@@ -267,7 +267,7 @@ verify_resource_row() {
 
 diagnostic_environment() {
     . /usr/share/libubox/jshn.sh
-    local work="$TMP_DIR/verification.$$" enabled=0 mode port d missing value g ip host hosts_group url expected hosts="" mappings="" servers server index=0 directory rc got classification sample_count=0 signature_before signature_after resources
+    local work="$TMP_DIR/verification.$$" enabled=0 mode port d missing value g ip host hosts_group url expected hosts="" mappings="" servers server index=0 directory rc got classification sample_count=0 signature_before signature_after resources verification_mode=${1:-full}
     mkdir -p "$work" || return 1
     chmod 700 "$work"
     V_PASS=0; V_FAIL=0; V_WARN=0; V_UNKNOWN=0; V_SKIP=0
@@ -282,6 +282,7 @@ diagnostic_environment() {
     signature_before=$(configuration_signature)
     json_init
     json_add_string configuration_signature "$signature_before"
+    json_add_string verification_mode "$verification_mode"
     json_add_string plugin_version "$VERSION"; json_add_int checked_at "$(date +%s)"
     json_add_array environment
     check_row 系统 info SYSTEM_INFO "$(. /etc/openwrt_release 2>/dev/null; echo "$DISTRIB_DESCRIPTION $DISTRIB_ARCH")" '' context
@@ -331,6 +332,10 @@ diagnostic_environment() {
         fi
         [ "$enabled" = 1 ] || continue
         if [ -z "$ip" ]; then check_row "节点 $g" unknown NO_SPEED_RESULT '尚无可用的节点结果，不能宣称固定 IP 已生效' '先完成有效测速'; continue; fi
+        if [ "$verification_mode" = quick ]; then
+            # 配置应用抽查每个平台一个域名；完整读回由“检查生效”执行。
+            hosts_group=$(printf '%s\n' "$hosts_group" | awk '{print $1; exit}')
+        fi
         for host in $hosts_group; do
             case "$g" in store|ps|xbox_old|switch)
                 if [ "$g" = ps ] && ! url=$(domain_url "$g" "$host"); then
@@ -353,7 +358,9 @@ diagnostic_environment() {
     done
     if [ "$enabled" = 1 ] && [ -n "$hosts" ]; then
         servers="127.0.0.1:$port 127.0.0.1:53"
-        for d in $FW_PORTS; do servers="$servers 127.0.0.1:$d"; done
+        if [ "$verification_mode" = full ]; then
+            for d in $FW_PORTS; do servers="$servers 127.0.0.1:$d"; done
+        fi
         for server in $(echo "$servers" | tr ' ' '\n' | uniq_keep_order); do
             index=$((index+1)); directory="$work/dns-$index"; mkdir -p "$directory"
             # Each endpoint's primary probe gates timeouts so one dead endpoint does not cause dozens of waits.
@@ -366,7 +373,7 @@ diagnostic_environment() {
             fi
             dns_batch "$server" "$directory" $hosts
             for d in $mappings; do host=${d%=*}; expected=${d#*=}; verify_dns_row "$host" "$server" "$expected" "$directory"; done
-            if [ "$mode" != off ] && { [ "$mode" = redirect ] || [ -n "$(best_ip com)" ]; }; then
+            if [ "$verification_mode" = full ] && [ "$mode" != off ] && { [ "$mode" = redirect ] || [ -n "$(best_ip com)" ]; }; then
                 for host in $SRV_NAMES; do
                     dns_capture srv "$host" "$server" "$directory/$host.srv"; dns_parse srv "$directory/$host.srv"
                     if [ "$DNS_STATUS" = ok ] && [ "$DNS_VALUES" = '80:assets1.xboxlive.com' ]; then
@@ -396,8 +403,13 @@ diagnostic_environment() {
     else check_row 'HTTP 302' skipped FEATURE_DISABLED '未开启'; fi
 
     # Resource availability is a separate layer, not proof of client routing or throughput.
-    resources=$(groups_active)
-    [ "$mode" = redirect ] && resources="$resources cn"
+    resources=""
+    if [ "$verification_mode" = full ]; then
+        resources=$(groups_active)
+        [ "$mode" = redirect ] && resources="$resources cn"
+    else
+        check_row 测试资源 skipped QUICK_APPLICATION_CHECK '配置应用已采用快速检查；完整资源校验请运行“检查生效”' '' measurement
+    fi
     for g in $(echo "$resources" | tr ' ' '\n' | uniq_keep_order); do
         if ! prepare_group_resource "$g"; then
             check_row "测速链接 $(group_label "$g")" unknown "$GROUP_RESOURCE_CODE" "$GROUP_RESOURCE_MESSAGE" '检查商店链接接口、路由器时钟与自定义资源配置' measurement '' '' "$g"

@@ -97,8 +97,17 @@ function retryRead(fn,attempts,delay){
 	});
 }
 
+// RPC 未返回也必须释放页面的等待状态；仅超时结束等待，不自动重发写操作。
+function requestWithTimeout(request,timeout){
+	return new Promise(function(resolve,reject){
+		var timer=setTimeout(function(){reject(new Error('XHR request timed out；后端可能仍在处理，请检查任务状态'));},timeout);
+		Promise.resolve(request).then(function(result){clearTimeout(timer);resolve(result);},function(err){clearTimeout(timer);reject(err);});
+	});
+}
+
 return view.extend({
 	retryDelay:500,
+	rpcTimeout:15000,
 	// 页面先读取配置并渲染，运行状态随后独立更新。
 	load:function(){
 		var delay=this.retryDelay;
@@ -307,7 +316,7 @@ return view.extend({
 	loadStatus:function(){
 		if(this.statusRequest)return this.statusRequest;
 		var self=this,generation=this.statusGeneration;
-		this.statusRequest=callStatus().then(function(status){
+		this.statusRequest=requestWithTimeout(callStatus(),this.rpcTimeout).then(function(status){
 			if(generation!==self.statusGeneration)return;
 			var initializing=false;
 			// 首次取得的已完成任务属于历史状态，后续更新再处理新任务完成事件。
@@ -400,12 +409,13 @@ return view.extend({
 			dom.content(this.featureNode,[E('p',{'class':style},[loading?'功能状态正在读取。':'功能状态等待重新读取，最近验收与日志保留在运行记录。'])]);
 			dom.content(this.downloadNode,[E('p',{'class':style},[loading?'下载观测正在读取。':'下载观测暂停更新，请等待状态恢复。'])]);
 			this.recordProgressNode.hidden=loading;dom.content(this.recordProgressNode,[E('p',{},['状态读取等待恢复，最近记录保留。'])]);
-			this.actionButtons.forEach(function(button){button.node.disabled=true;});this.nextStatusPoll=Date.now()+5000;return;
+			this.updateActionButtons();this.nextStatusPoll=Date.now()+5000;return;
 		}
 		this.statusValid=true;
 		this.latestStatus=status;
 		var service=status.enabled?(status.running?'加速运行中':'加速启动异常'):'加速已关闭';
 		var verification=application&&application.status!=='none'?(APPLY_STATES[application.status]||'等待确认')+' · '+formatTime(application.checked_at):'等待首次验收';
+		if(application&&application.verification_mode==='quick')verification='快速抽查 · '+verification;
 		if(application&&application.same_configuration===false)verification+=' · 配置已变化，等待重新检查';
 		var rows=[['当前插件版本',status.version||'等待读取'],['加速服务',service],['最近验收',verification],['最近测速',taskText(status.last_test,false)],['最近操作',taskText(task,false)]];
 		dom.content(this.statusNode,rows.map(function(row){return E('tr',{'class':'tr'},[E('td',{'class':'td',style:'width:25%'},[row[0]]),E('td',{'class':'td'},[row[1]])]);}));
@@ -438,8 +448,11 @@ return view.extend({
 		if(this.pendingExport&&task&&task.id===this.pendingExport&&['queued','running'].indexOf(task.status)===-1){this.pendingExport=null;if(task.code==='REPORT_READY'&&status.report_ready)this.downloadReport();else ui.addNotification(null,E('p',{},['诊断报告生成失败，详情见运行记录。']),'error');}
 	},
 	updateActionButtons:function(){
-		var status=this.latestStatus||{},busy=busyTask(status),pending=!!this.actionInFlight,valid=this.statusValid;
-		this.actionButtons.forEach(function(button){button.node.disabled=!valid||(button.command==='cancel'?!busy:busy||pending||!!(button.predicate&&!button.predicate(status)));});
+		var status=this.latestStatus||{},busy=busyTask(status),pending=!!this.actionInFlight,valid=this.statusValid,cancelling=!!this.cancelInFlight;
+		this.actionButtons.forEach(function(button){
+			var maintenance=['apply','restart','clear_log'].indexOf(button.command)!==-1;
+			button.node.disabled=button.command==='cancel'?cancelling||!(!valid||busy||pending):(!valid&&!maintenance)||pending||(busy&&!maintenance)||!!(button.predicate&&!button.predicate(status));
+		});
 	},
 	flowsFor:function(status,group){var observation=status.observation||{},selected=this.selectedDevices;if(!observation.fresh||!observation.available||!status.enabled)return [];return(observation.flows||[]).filter(function(flow){return(!selected.length||selected.indexOf(flow.device_ip)!==-1)&&(flow.groups||'').split(',').indexOf(group)!==-1;});},
 	updateDownloads:function(status){
@@ -500,13 +513,13 @@ return view.extend({
 			return E('tr',{'class':'tr'},[E('td',{'class':'td xa-small'},[formatTime(event.time)]),E('td',{'class':'td '+severity},[event.level==='ERROR'?'异常':event.level==='WARN'?'注意':'日常']),
 				E('td',{'class':'td'},[E('details',{},[E('summary',{},[EVENT_TITLES[event.code]||(TASK_TYPES[event.kind]||'运行事件')]),E('p',{'class':'xa-small'},[event.message||'',' · '+(event.code||'')])])])]);
 		});
-		dom.content(this.eventsNode,rows.length?[E('p',{'class':'xa-muted'},[result.source==='persisted'?'正在查看重启前保存的历史事件。':'日常事件批量保存，关键异常及时保存。']),E('div',{'class':'xa-table-wrap'},[E('table',{'class':'table'},[E('tr',{'class':'tr'},['时间','类型','事件'].map(function(label){return E('th',{'class':'th'},[label]);}))].concat(rows))])]:[E('p',{'class':'xa-muted'},[result.records_error||'当前筛选暂无事件。'])]);
+		dom.content(this.eventsNode,(result.records_error?[E('p',{'class':'xa-warn'},[result.records_error])]:[]).concat(rows.length?[E('p',{'class':'xa-muted'},[result.source==='persisted'?'正在查看重启前保存的历史事件。':'日常事件批量保存，关键异常及时保存。']),E('div',{'class':'xa-table-wrap'},[E('table',{'class':'table'},[E('tr',{'class':'tr'},['时间','类型','事件'].map(function(label){return E('th',{'class':'th'},[label]);}))].concat(rows))])]:[E('p',{'class':'xa-muted'},['当前筛选暂无事件。'])]));
 		var tasks=(result.tasks||[]).slice().sort(function(a,b){return(b.finished_at||b.started_at||0)-(a.finished_at||a.started_at||0);});
 		dom.content(this.taskDetails,[E('h3',{},['测速与操作历史'])].concat(tasks.length?tasks.map(function(task){return E('details',{'class':'xa-disclosure'},[E('summary',{},[taskText(task,false)]),E('pre',{style:'white-space:pre-wrap'},[taskText(task,true)])]);}):[E('p',{'class':'xa-muted'},['任务结束后在这里保留结果。'])]));
 	},
 	loadRecords:function(){
 		var self=this;if(this.recordsLoading)return this.recordsLoading;
-		this.recordsLoading=callRecords().then(function(result){self.updateRecords(result);}).catch(function(err){self.updateRecords(Object.assign({},self.latestRecords,{records_error:'读取记录失败：'+err.message}));}).finally(function(){self.recordsLoading=null;});return this.recordsLoading;
+		this.recordsLoading=requestWithTimeout(callRecords(),this.rpcTimeout).then(function(result){if(!result.busy)self.updateRecords(result);}).catch(function(err){self.updateRecords(Object.assign({},self.latestRecords,{records_error:'读取记录失败：'+err.message}));}).finally(function(){self.recordsLoading=null;});return this.recordsLoading;
 	},
 	updateEnvironment: function(result) {
 		var self = this, groups = {}, entries = [];
@@ -589,7 +602,7 @@ return view.extend({
 			if(generation!==self.statusGeneration)return;
 			var report=JSON.parse(text);
 			self.updateEnvironment(report);
-			self.envNote.textContent='完整验收记录于 '+formatTime(report.checked_at)+'；实时下载连接见总览，速度效果需同资源对比。';
+			self.envNote.textContent=(report.verification_mode==='quick'?'快速抽查':'完整验收')+'记录于 '+formatTime(report.checked_at)+'；实时下载连接见总览，速度效果需同资源对比。';
 		}).catch(function(err){if(generation===self.statusGeneration)self.envNote.textContent='无法读取完整报告：'+err.message+'；请重新验收。';})
 			.finally(function(){if(generation===self.statusGeneration)self.applicationLoading=null;});
 		return this.applicationLoading;
@@ -622,22 +635,29 @@ return view.extend({
 	runAction:function(command,args){
 		var self=this;args=args||{};
 		if(command==='test'&&!args.groups){ui.addNotification(null,E('p',{},['请选择需要测速的平台。']),'info');return Promise.resolve();}
-		this.actionInFlight=true;this.updateActionButtons();
-		return callAction(command,args.groups||'',args.result_id||'').then(function(result){
+		this.actionInFlight=(this.actionInFlight||0)+1;if(command==='cancel')this.cancelInFlight=true;this.updateActionButtons();
+		return requestWithTimeout(callAction(command,args.groups||'',args.result_id||''),this.rpcTimeout).then(function(result){
+			if(command==='cancel')self.pendingExport=null;
 			if(!result.ok)ui.addNotification(null,E('p',{},[result.message||'操作失败']),'error');
-			else if(result.accepted&&command==='export')self.pendingExport=result.task_id;
-			return callStatus();
-		}).then(function(status){self.updateStatus(status);if(command==='clear_log')return self.loadRecords();}).catch(function(err){ui.addNotification(null,E('p',{},['操作失败：'+err.message]),'error');}).finally(function(){self.actionInFlight=false;self.updateActionButtons();});
+			else if(result.accepted){
+				if(command==='export')self.pendingExport=result.task_id;
+				var kind=command.indexOf('test')===0?'measure':command.indexOf('adopt_')===0?'adopt':command==='export'?'report':command;
+				self.updateStatus(Object.assign({},self.latestStatus,{testing:true,last_task:{id:result.task_id,kind:kind,status:'queued',stage:'queued'}}));
+			}
+		}).catch(function(err){ui.addNotification(null,E('p',{},['操作请求失败：'+err.message+'；任务状态会自动刷新。']),'error');}).finally(function(){
+			self.actionInFlight=Math.max(0,(self.actionInFlight||0)-1);if(command==='cancel')self.cancelInFlight=false;self.updateActionButtons();self.nextStatusPoll=0;
+			// 操作按钮在受理后恢复，状态刷新独立完成。
+			self.loadStatus();if(command==='clear_log')self.loadRecords();
+		});
 	},
 	handleSave:function(ev){
-		if(this.statusValid===false||busyTask(this.latestStatus||{})||this.actionInFlight){ui.addNotification(null,E('p',{},['状态恢复且当前任务完成后可保存配置。']),'info');return Promise.resolve();}
 		return this.super('handleSave',[ev]);
 	},
 	handleSaveApply:function(ev,mode){
 		var self=this;
-		if(this.statusValid===false||busyTask(this.latestStatus||{})||this.actionInFlight){ui.addNotification(null,E('p',{},['状态恢复且当前任务完成后可保存并应用配置。']),'info');return Promise.resolve();}
 		if(this.appliedHandler)document.removeEventListener('uci-applied',this.appliedHandler);
-		this.appliedHandler=function(){document.removeEventListener('uci-applied',self.appliedHandler);self.appliedHandler=null;self.runAction('apply');};
+		// 配置提交由 procd 的 reload trigger 启动应用任务，页面只刷新状态。
+		this.appliedHandler=function(){document.removeEventListener('uci-applied',self.appliedHandler);self.appliedHandler=null;self.nextStatusPoll=0;self.loadStatus();};
 		document.addEventListener('uci-applied',this.appliedHandler);return this.super('handleSaveApply',[ev,mode]);
 	}
 });

@@ -103,10 +103,8 @@ service_stopped() {
 }
 
 reload_service() {
-	if [ "$(uci -q get xbox-accel.main.enabled)" = 1 ]; then
-		"$PROG" _validate || return 1
-	fi
-	start
+	# UCI 应用只等待任务受理；DNS/Passwall 更新由后台 worker 执行。
+	"$PROG" start_apply config_change
 }
 
 service_triggers() {

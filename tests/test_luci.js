@@ -15,6 +15,7 @@ String.prototype.format=function(...args){let i=0;return this.replace(/%[sd]/g,(
 function E(tag,attrs,children){
 	return {tag,attrs:attrs||{},children:children||[],value:attrs?.value||'',textContent:'',disabled:false,checked:false,
 		scrollTop:0,clientHeight:0,scrollHeight:0,events:{},
+		classList:{values:new Set(),add(value){this.values.add(value);},remove(value){this.values.delete(value);},contains(value){return this.values.has(value);}},
 		addEventListener(name,handler){this.events[name]=handler;},hasAttribute(name){return this.attrs[name]!=null;}};
 }
 function text(node){
@@ -63,12 +64,14 @@ class MapMock{
 const view={extend(def){def.super=function(name){calls.push(['super',name]);return Promise.resolve();};return def;}};
 // 故障注入：模拟浏览器在取得响应前中断请求（LuCI 报 XHR request aborted by browser）。
 const faults={uci:0,status:0,render:0,error:null};
-let deferredStatus=null;
+let deferredStatus=null,deferredAction=null,deferredRecords=null;
 const interrupted=()=>faults.error||new Error('XHR request aborted by browser');
 const rpc={declare(spec){rpcSpecs.push(spec);return(...args)=>{
 	calls.push([spec.method,...args]);
 	if(spec.method==='status'&&faults.status>0){faults.status--;return Promise.reject(interrupted());}
 	if(spec.method==='status'&&deferredStatus)return deferredStatus;
+	if(spec.method==='action'&&deferredAction)return typeof deferredAction==='function'?deferredAction(...args):deferredAction;
+	if(spec.method==='records'&&deferredRecords)return deferredRecords;
 	return Promise.resolve(spec.method==='status'?status:spec.method==='environment'?environment:spec.method==='records'?records:actionReply);
 };}};
 class DropdownMock{
@@ -96,6 +99,12 @@ const body=source.replace(/^'require [^']+';$/gm,'');
 const v=new Function('view','form','uci','rpc','poll','ui','dom','E','L','document','window','fs','URL',body)(
 	view,form,uci,rpc,poll,ui,dom,E,L,document,{confirm:()=>true},fileApi,urlApi);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+function bounded(request){
+	return new Promise((resolve,reject)=>{
+		const timer=setTimeout(()=>reject(new Error('请求未在测试期限内恢复')),500);
+		Promise.resolve(request).then(result=>{clearTimeout(timer);resolve(result);},error=>{clearTimeout(timer);reject(error);});
+	});
+}
 
 (async()=>{
 	const page=await v.render(await v.load());
@@ -144,21 +153,25 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 	assert(v.buttons.adopt_ps.disabled);
 	assert(text(v.resultRows.ps.result).includes('重新测速'));
 
-	// 排队与运行阶段互斥，取消保留可用；保存配置等待任务完成。
+	// 测速任务串行执行，维护与保存配置在后台任务期间可用。
 	v.updateStatus({...status,last_task:{id:'q1',kind:'measure',status:'queued',stage:'queued'}});
-	assert(v.buttons.test.disabled && v.buttons.restart.disabled && v.buttons.adopt_ps.disabled);
+	assert(v.buttons.test.disabled && v.buttons.adopt_ps.disabled);
+	assert(!v.buttons.restart.disabled && !v.buttons.apply.disabled && !v.buttons.clear_log.disabled);
 	assert(!v.buttons.cancel.disabled);
-	calls.length=0;await v.handleSaveApply({},'0');
-	assert(!calls.some(c=>c[0]==='super'));
+	calls.length=0;await v.handleSave({});await v.handleSaveApply({},'0');
+	assert(calls.some(c=>c[0]==='super'&&c[1]==='handleSave'));
+	assert(calls.some(c=>c[0]==='super'&&c[1]==='handleSaveApply'));
 	v.updateStatus({...status,last_task:{id:'q1',kind:'measure',status:'running',stage:'quick_ps',progress:{completed:2,total:5,valid:1}}});
 	assert(text(v.progressNode).includes('PlayStation · 初筛'));
 	assert(text(v.progressNode).includes('2/5'));
 
-	// 状态失败保留已有日志并暂停修改，恢复后重新启用动作。
+	// 状态失败保留已有日志与恢复操作，恢复后重新启用测速。
 	v.updateStatus({status_error:'RPC unavailable'});
 	assert(text(v.statusNode).includes('状态读取失败'));
 	assert.strictEqual(v.logNode.value,status.log);
 	assert(v.buttons.test.disabled);
+	assert(!v.buttons.apply.disabled && !v.buttons.restart.disabled,'状态查询失败时可提交恢复操作');
+	assert(!v.buttons.cancel.disabled,'状态查询失败时仍可取消任务');
 	v.updateStatus(status);
 	assert(!v.buttons.test.disabled);
 
@@ -265,7 +278,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 	calls.length=0;await pollStatus();assert(!calls.some(c=>c[0]==='status'));
 	v.nextStatusPoll=0;await pollStatus();assert(calls.some(c=>c[0]==='status'));
 
-	// 导出等待对应任务终态；UCI 提交完成后才应用。
+	// 导出等待对应任务终态；UCI 提交完成后刷新已由服务触发器启动的任务。
 	v.pendingExport='export1';calls.length=0;
 	v.updateStatus({...status,last_task:{id:'export1',kind:'report',status:'queued'}});
 	assert.strictEqual(v.pendingExport,'export1');
@@ -276,8 +289,90 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 	await v.handleSaveApply({},'0');
 	assert(calls.some(c=>c[0]==='super'));assert(!calls.some(c=>c[0]==='action'));
 	listeners.get('uci-applied')();await tick();
-	assert(calls.some(c=>c[0]==='action'&&c[1]==='apply'));
+	assert(calls.some(c=>c[0]==='status'));
+	assert(!calls.some(c=>c[0]==='action'&&c[1]==='apply'),'服务触发器负责应用，页面保持单次提交');
 	assert(!listeners.has('uci-applied'));
+
+	// 后续状态请求挂起时，已受理操作结束等待，取消与保存继续可用。
+	let resolveActionStatus;
+	deferredStatus=new Promise(resolve=>{resolveActionStatus=resolve;});
+	actionReply={ok:true,accepted:true,task_id:'slow-apply'};
+	await v.runAction('apply');
+	assert(!v.actionInFlight && !v.buttons.cancel.disabled && !v.buttons.restart.disabled);
+	calls.length=0;await v.handleSave({});assert(calls.some(c=>c[0]==='super'&&c[1]==='handleSave'));
+	deferredStatus=null;resolveActionStatus(status);await v.statusRequest;
+	actionReply={ok:true};
+
+	// 取消先返回时，原请求仍被计入等待；取消自身不能重复点击。
+	let resolvePendingAction,resolveCancel;
+	const pendingAction=new Promise(resolve=>{resolvePendingAction=resolve;});
+	const pendingCancel=new Promise(resolve=>{resolveCancel=resolve;});
+	deferredAction=command=>command==='cancel'?pendingCancel:pendingAction;
+	v.updateStatus(status);calls.length=0;
+	const runningAction=v.buttons.apply.attrs.click();
+	assert(v.actionInFlight && !v.buttons.cancel.disabled && v.buttons.apply.disabled);
+	const cancelling=v.buttons.cancel.attrs.click();
+	assert(v.buttons.cancel.disabled,'取消正在请求时不能重复取消');
+	await v.buttons.cancel.attrs.click();
+	assert.strictEqual(calls.filter(c=>c[0]==='action'&&c[1]==='cancel').length,1);
+	resolveCancel({ok:true});await cancelling;
+	assert(v.actionInFlight && v.buttons.apply.disabled,'取消返回不能释放其他仍挂起的请求');
+	resolvePendingAction({ok:true});await runningAction;await tick();
+	assert(!v.actionInFlight && !v.buttons.apply.disabled);
+	deferredAction=null;
+
+	// 写请求永久挂起：超时恢复按钮和转圈，不重发；迟到响应不得覆盖新状态。
+	assert.strictEqual(v.rpcTimeout,15000);
+	v.rpcTimeout=10;
+	let resolveLateAction;
+	deferredAction=new Promise(resolve=>{resolveLateAction=resolve;});
+	deferredStatus=new Promise(()=>{});v.updateStatus(status);calls.length=0;
+	const timeoutAction=v.buttons.apply.attrs.click();
+	assert(v.buttons.apply.classList.contains('spinning')&&!v.buttons.cancel.disabled);
+	await v.handleSave({});await v.handleSaveApply({},'0');
+	assert(calls.some(c=>c[0]==='super'&&c[1]==='handleSave'));
+	assert(calls.some(c=>c[0]==='super'&&c[1]==='handleSaveApply'));
+	await bounded(timeoutAction);
+	assert(!v.actionInFlight && !v.buttons.apply.disabled && !v.buttons.apply.classList.contains('spinning'));
+	assert(calls.some(c=>c[0]==='notify'&&c[1].includes('timed out')&&c[1].includes('后端可能仍在处理')));
+	assert.strictEqual(calls.filter(c=>c[0]==='action'&&c[1]==='apply').length,1,'超时不重发修改操作');
+	await bounded(v.statusRequest);assert.strictEqual(v.statusRequest,null);
+	deferredStatus=null;deferredAction=null;await v.loadStatus();
+	resolveLateAction({ok:true,accepted:true,task_id:'late-action'});await tick();
+	assert.notStrictEqual(v.latestStatus.last_task?.id,'late-action','超时后的迟到结果不能重新更新页面');
+
+	// 状态请求永久挂起：每次超时清理复用锁；连续失败后取消和维护仍可用。
+	deferredStatus=new Promise(()=>{});v.updateStatus(status);v.statusFailures=0;calls.length=0;
+	for(let i=0;i<3;i++){
+		const statusRequest=v.loadStatus();
+		assert.strictEqual(v.loadStatus(),statusRequest);
+		await bounded(statusRequest);assert.strictEqual(v.statusRequest,null);
+	}
+	assert.strictEqual(calls.filter(c=>c[0]==='status').length,3);
+	assert(!v.statusValid && text(v.statusNode).includes('timed out'));
+	assert(!v.buttons.cancel.disabled && !v.buttons.apply.disabled && !v.buttons.restart.disabled && !v.buttons.clear_log.disabled);
+	assert(v.buttons.test.disabled && v.logNode.value===status.log);
+	deferredStatus=null;await v.loadStatus();assert(v.statusValid&&!v.buttons.test.disabled);
+
+	// 记录请求永久挂起保留历史并结束等待；写锁忙时不抹去已有记录。
+	const savedRecords=v.latestRecords;
+	deferredRecords=new Promise(()=>{});calls.length=0;
+	const recordsRequest=v.loadRecords();assert.strictEqual(v.loadRecords(),recordsRequest);
+	await bounded(recordsRequest);
+	assert.strictEqual(v.recordsLoading,null);
+	assert.deepStrictEqual(v.latestRecords.tasks,savedRecords.tasks);
+	assert(text(v.eventsNode).includes('timed out'));
+	assert.strictEqual(calls.filter(c=>c[0]==='records').length,1);
+	deferredRecords=null;const fullRecords=records;
+	records={busy:true};await v.loadRecords();assert.deepStrictEqual(v.latestRecords.tasks,savedRecords.tasks);
+	records=fullRecords;await v.loadRecords();assert(!v.latestRecords.records_error);
+
+	// 状态不可用时取消仍会提交，并结束对已取消导出的等待。
+	v.updateStatus({status_error:'RPC unavailable'});v.pendingExport='cancelled-export';calls.length=0;
+	await bounded(v.buttons.cancel.attrs.click());await tick();
+	assert(calls.some(c=>c[0]==='action'&&c[1]==='cancel'));
+	assert.strictEqual(v.pendingExport,null);assert(!v.actionInFlight);
+	v.rpcTimeout=15000;
 
 	// 载入请求被浏览器中断：自动重试后完整渲染，配置与状态都取得。
 	v.retryDelay=1;faults.uci=2;faults.status=1;

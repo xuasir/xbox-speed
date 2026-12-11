@@ -113,6 +113,15 @@ start() { echo start; }
 ''' + restart + '\nrestart; echo result:$?')
         self.assertEqual(output, 'stop\nresult:3')
 
+    def test_config_reload_only_admits_background_work(self):
+        hook = function('files/etc/init.d/xbox-accel', 'reload_service')
+        output = self.run_shell('''
+PROG=program
+program() { echo "$*"; }
+start() { echo synchronous-service-start; return 1; }
+''' + hook + '\nreload_service')
+        self.assertEqual(output, 'start_apply config_change')
+
 
 if __name__ == '__main__':
     unittest.main()

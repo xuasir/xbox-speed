@@ -3,7 +3,7 @@
 # 结构：主 dnsmasq 只写固定规则，把 Xbox 下载域名交给本插件的解析实例；
 #       换节点、切模式只改解析实例的配置，不动主 dnsmasq。
 
-VERSION=0.3.3
+VERSION=0.3.4
 NAME=xbox-accel
 STATE_DIR=/etc/xbox-accel
 RUN_DIR=/var/run/xbox-accel
@@ -389,6 +389,7 @@ discover() {
 					task_event WARN "$code" "resolver=$resolver host=$h exit=$rc；未获得公网 IPv4，请检查上游、域名和网络"
 				fi
 			) &
+			[ $((index % 4)) -ne 0 ] || wait
 		done
 	done
 	for subnet in current $(ecs_subnets | ipv4s | uniq_keep_order); do
@@ -411,6 +412,7 @@ discover() {
 					task_event WARN "$code" "HTTPDNS host=$h ecs=$subnet curl_exit=$rc error=$(head -c 250 "$d/error$index" 2>/dev/null)；请检查请求错误与地址列表"
 				fi
 			) &
+			[ $((index % 4)) -ne 0 ] || wait
 		done
 	done
 	wait
@@ -422,6 +424,8 @@ candidates() {
 	local group=$1 max
 	max=$(to_int "$(cfg max_candidates 60)")
 	[ "$max" -gt 0 ] || max=60
+	# 首次恢复先取得可用节点；手动与计划测速按用户设置扩大比较范围。
+	if [ "${TASK_TRIGGER:-}" = first_run ] && [ "$max" -gt 12 ]; then max=12; fi
 	{
 		best_ip "$group"
 		cfg "extra_ips_$group" '' | tr ' ' '\n' | ipv4s
@@ -636,7 +640,7 @@ lock() {
 	flock -n 8 || die "已有测速或健康检查正在运行"
 	echo $$ >"$RUN_DIR/task.pid"
 	LOG_ACTIVE=1
-	trap 'task_exit_rc=$?; measurement_cleanup || task_exit_rc=1; task_on_exit "$task_exit_rc"; rm -f "$RUN_DIR/task.pid"; rm -rf "$TMP_DIR"/discover.*; rm -f "$TMP_DIR/probe-error-$$.txt"' EXIT
+	trap 'task_exit_rc=$?; measurement_cleanup || task_exit_rc=1; task_on_exit "$task_exit_rc"; rm -f "$RUN_DIR/task.pid"; rm -rf "$TMP_DIR/discover.$$" "$TMP_DIR/verification.$$"; rm -f "$TMP_DIR/probe-error-$$.txt"' EXIT
 	trap 'TASK_STATUS=cancelled; TASK_CODE=CANCELLED; TASK_MESSAGE=任务被用户或服务停止; exit 130' INT TERM
 }
 
@@ -652,9 +656,15 @@ apply_lock() {
 	done
 }
 
+# 任务控制不经过 procd.sh 的阻塞 flock；每次 RPC 最多等待三秒。
+task_service_call() (
+	close_service_fds
+	exec ubus -t 3 call service "$@"
+)
+
 # 后台任务交给 procd 运行，不依赖浏览器页面或 SSH 会话
 start_task() {
-	local kind=${1:-all} trigger=${2:-manual_cli} selection=${3:-} result_id=${4:-}
+	local kind=${1:-all} trigger=${2:-manual_cli} selection=${3:-} result_id=${4:-} services payload
 	case "$kind" in all | cn | com | store | ps | xbox_old | switch | apply | restart | verify | report | measure | adopt) ;; *) die "未知任务：$kind" ;; esac
 	case "$kind" in
 	measure) measurement_groups "${selection:-all}" >/dev/null || die '请选择有效的测速平台' ;;
@@ -663,29 +673,46 @@ start_task() {
 	mkdir -p "$RUN_DIR"
 	exec 9>"$RUN_DIR/launch.lock"
 	flock -n 9 || die "另一个任务正在启动"
-	if task_running || ubus call service list '{"name":"xbox-accel-task"}' 2>/dev/null | grep -q '"running": true'; then
+	services=$(task_service_call list '{"name":"xbox-accel-task"}' 2>/dev/null) || die '[TASK_CONTROL_FAILED] 无法读取任务服务（RPC 超时或不可用），请稍后重试'
+	if task_running || printf '%s\n' "$services" | grep -qE '"running"[[:space:]]*:[[:space:]]*true'; then
 		die "已有任务在运行，请等待完成或先停止"
 	fi
 	rm -f "$RUN_DIR/task.pid"
-	# procd 不会重新启动已经退出、参数又没有变化的实例，先移除旧实例
-	ubus call service delete '{"name":"xbox-accel-task"}' >/dev/null 2>&1
+	# 每次命令包含新的任务 ID，无需先 delete；procd 会更新已退出的实例。
 	if [ "$kind" = report ]; then
 		mkdir -p "$TMP_DIR"
 		last_task_document >"$TMP_DIR/export-target-task.json"
 	fi
 	case "$kind" in all|cn|com|store|ps|xbox_old|switch) task_prepare "" test "$trigger" || true ;; *) task_prepare "" "$kind" "$trigger" || true ;; esac
 	[ "$TASK_MEMORY_READY" = 1 ] || die "无法记录任务状态，已取消启动；检查 /tmp 可写性和空间"
-	initscript=/usr/bin/xbox-accel
-	service_triggers() { :; }
-	. /lib/functions/procd.sh
-	procd_open_service xbox-accel-task /usr/bin/xbox-accel
-	procd_open_instance worker
-	procd_set_param command /usr/bin/xbox-accel _worker "$kind" "$trigger" "$TASK_ID" "$selection" "$result_id"
-	procd_set_param env PATH="$PATH"
-	procd_set_param stderr 1
-	procd_close_instance
-	if ! procd_close_service; then
-		TASK_STATUS=failed; TASK_CODE=START_FAILED; TASK_MESSAGE=procd任务注册失败; TASK_FINISHED=$(date +%s); task_snapshot 1; return 1
+	# reload 钩子可能仍持有 rc.common 的服务锁；直接提交 JSON，避免嵌套
+	# procd_close_service 再获取继承的锁，把整个配置应用链路拖住。
+	payload=$(
+		. /usr/share/libubox/jshn.sh
+		json_init
+		json_add_string name xbox-accel-task
+		json_add_string script /usr/bin/xbox-accel
+		json_add_object instances
+		json_add_object worker
+		json_add_array command
+		json_add_string '' /usr/bin/xbox-accel
+		json_add_string '' _worker
+		json_add_string '' "$kind"
+		json_add_string '' "$trigger"
+		json_add_string '' "$TASK_ID"
+		json_add_string '' "$selection"
+		json_add_string '' "$result_id"
+		json_close_array
+		json_add_object env
+		json_add_string PATH "$PATH"
+		json_close_object
+		json_add_boolean stderr 1
+		json_close_object
+		json_close_object
+		json_dump
+	)
+	if [ -z "$payload" ] || ! task_service_call set "$payload" >/dev/null 2>&1; then
+		TASK_STATUS=failed; TASK_CODE=START_FAILED; TASK_MESSAGE='任务注册未确认（RPC 超时或不可用），请检查状态后重试'; TASK_FINISHED=$(date +%s); task_snapshot 1; say "$TASK_MESSAGE"; return 1
 	fi
 	printf '任务已受理：%s。尚未完成，请等待任务摘要。\n' "$TASK_ID"
 }
@@ -693,10 +720,9 @@ start_task() {
 ppid_of() { sed -n 's/^[0-9]* (.*) [A-Za-z] \([0-9]*\) .*/\1/p' "/proc/$1/stat" 2>/dev/null; }
 
 children_of() {
-	local f
-	for f in /proc/[0-9]*/stat; do
-		sed -n "s/^\([0-9][0-9]*\) (.*) [A-Za-z] $1 .*/\1/p" "$f" 2>/dev/null
-	done
+	# 一次读取进程表，减少取消任务时逐进程启动 sed 的开销。
+	awk -v parent="$1" '{ pid=$1; sub(/^[0-9]+ \(.*\) [A-Za-z] /, "");
+		if ($1 == parent) print pid }' /proc/[0-9]*/stat 2>/dev/null
 }
 
 # 只终止确认属于该任务的进程及其子进程，不按名字批量杀 curl
@@ -759,7 +785,7 @@ is_ancestor() {
 }
 
 cancel_task() {
-	local pid attempt
+	local pid attempt result
 	pid=$(cat "$RUN_DIR/task.pid" 2>/dev/null)
 	# 任务自己触发的重载不能反过来杀掉任务
 	[ -n "$pid" ] && is_ancestor "$pid" && return 0
@@ -773,8 +799,14 @@ cancel_task() {
 			process_matches "$pid" xbox-accel || break
 			sleep 1
 		done
+		if process_matches "$pid" xbox-accel; then kill_tree "$pid" KILL; fi
 	fi
-	ubus call service delete '{"name":"xbox-accel-task"}' >/dev/null 2>&1
+	task_service_call delete '{"name":"xbox-accel-task"}' >/dev/null 2>&1; result=$?
+	# NOT_FOUND=4：没有已注册任务也是取消完成；超时不能误报成功。
+	case "$result" in
+	0|4) ;;
+	*) flock -u 9; say '[TASK_CONTROL_FAILED] 无法确认任务服务已删除（RPC 超时或不可用），请稍后重试'; return 1 ;;
+	esac
 	rm -f "$RUN_DIR/task.pid"
 	if ! process_matches "$pid" xbox-accel; then finish_cancelled_record; fi
 	flock -u 9
@@ -1232,8 +1264,8 @@ post_start() {
 
 teardown() {
 	local cleanup_instance stale_rules result=0 main_rc
+	cancel_task || return 1
 	apply_lock
-	cancel_task
 	# sync_main 会移除状态文件；提前记住旧实例和旧端口的规则。
 	cleanup_instance=$(cat "$STATE_DIR/main_instance" 2>/dev/null)
 	[ -n "$cleanup_instance" ] || cleanup_instance=$(cat "$STATE_DIR/pending_instance" 2>/dev/null)
@@ -1285,6 +1317,8 @@ resolver_pids() {
 }
 
 resolver_running() {
+	# 优先核对 dnsmasq 自己写入的 PID；身份与配置校验继续保留。
+	resolver_process "$(cat "$RUN_DIR/dnsmasq.pid" 2>/dev/null)" && return 0
 	[ -n "$(resolver_pids)" ]
 }
 
@@ -1544,6 +1578,10 @@ cmd_test() {
 	TASK_CODE=RUNNING
 	for g in $groups; do
 		[ "$intent" != measure ] && [ "$only" != all ] && [ "$only" != "$g" ] && continue
+		if [ "${TASK_TRIGGER:-}" = first_run ] && group_result_ready "$g"; then
+			group_report "$g" skipped CURRENT_NODE_READY '当前节点可用，首次选优继续处理缺少节点的平台'
+			continue
+		fi
 		if test_group "$g"; then success=$((success+1)); partial=$((partial+${TEST_GROUP_PARTIAL:-0})); else failed=$((failed+1)); fi
 	done
 	if [ "$success" -eq 0 ]; then
@@ -1815,18 +1853,20 @@ json_preflight) quick_environment ;;
 json_records) json_records ;;
 _observe) observation_loop ;;
 start_apply)
-	missing=0
-	if is_enabled; then for group in $(groups_active); do group_result_ready "$group" || missing=1; done; fi
-	if [ "$missing" = 1 ]; then start_task all first_run; else start_task apply "${2:-manual_ui}"; fi
+	# 保存的新配置优先于测速；应用始终先完成，首次选优随后独立执行。
+	cancel_task || exit 1
+	start_task apply "${2:-manual_ui}"
 	;;
 start_verify) start_task verify "${2:-manual_ui}" ;;
-start_restart) start_task restart "${2:-manual_ui}" ;;
+start_restart) cancel_task && start_task restart "${2:-manual_ui}" ;;
 start_report) start_task report "${2:-manual_ui}" ;;
 _worker)
 	mkdir -p "$TMP_DIR"
 	QUIET=1
 	exec >>"$LOG_FILE" 2>&1
 	TASK_ID=${4:-}; TASK_TRIGGER=${3:-manual_ui}
+	# 子 shell 结束时保存终态并释放任务锁，然后才启动首次测速。
+	(
 	case "$2" in
 	apply|restart|verify) cmd_application_task "$2" ;;
 	report) cmd_report_task ;;
@@ -1834,6 +1874,21 @@ _worker)
 	adopt) cmd_adopt_measurement "$5" "$6" ;;
 	*) TASK_KIND=test; cmd_test "$2" ;;
 	esac
+	); worker_rc=$?
+	case "$2:$worker_rc" in
+	apply:0|apply:2|restart:0|restart:2)
+		if is_enabled; then
+			for group in $(groups_active); do
+				if ! group_result_ready "$group"; then
+					next_task_id="$(date '+%Y%m%dT%H%M%S')-$$"
+					[ "$next_task_id" != "$TASK_ID" ] || next_task_id="${next_task_id}0"
+					# 当前 procd worker 继续管理首次测速，应用任务的终态已单独保存。
+					exec /usr/bin/xbox-accel _worker all first_run "$next_task_id"
+				fi
+			done
+		fi ;;
+	esac
+	exit "$worker_rc"
 	;;
 _validate) validate_config ;;
 _setup) setup ;;
